@@ -1,0 +1,16 @@
+/inputs/
+/outputs/
+/results/
+/data/
+*.fastq
+*.fastq.gz
+*.fq
+*.fq.gz
+*.bam
+*.sam
+*.cram
+*.IS/
+*.log
+.env
+.Rhistory
+__pycache__/
