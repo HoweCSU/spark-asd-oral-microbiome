@@ -5,15 +5,21 @@ dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 png_file <- file.path(out_dir, "snp_species_abundance_overlap_600dpi.png")
 pdf_file <- file.path(out_dir, "snp_species_abundance_overlap.pdf")
 
-species_counts <- c(
-  "Abundance-associated species" = 11,
-  "Species not abundance-associated" = 23
-)
-
-snp_counts <- c(
-  "SNPs in abundance-associated species" = 17,
-  "SNPs in species not abundance-associated" = 49
-)
+args <- commandArgs(trailingOnly = TRUE)
+workbook <- if (length(args)) args[1] else file.path("inputs", "Additional file 2.xlsx")
+s3 <- readxl::read_excel(workbook, sheet = "S3_Species_Associations", skip = 4)
+s4 <- readxl::read_excel(workbook, sheet = "S4_SNP_MWAS", skip = 4)
+stopifnot(!anyDuplicated(s3$Species), !anyDuplicated(s4$SNP),
+          is.logical(s3$Validation), is.logical(s4$Validation),
+          !anyNA(s3$Validation), !anyNA(s4$Validation))
+carriers <- s4$Species[s4$Validation]
+stopifnot(length(carriers) > 0, all(carriers %in% s3$Species))
+counts <- function(species) {
+  hit <- species %in% s3$Species[s3$Validation]
+  c(sum(hit), sum(!hit))
+}
+snp_counts <- counts(carriers)
+species_counts <- counts(unique(carriers))
 
 cols <- c(
   "abundance_associated" = "#D1D1D1",
@@ -92,17 +98,17 @@ make_figure <- function(device = c("png", "pdf")) {
   )
   
   draw_two_slice_pie(
-    species_counts,
-    panel_label = "a",
-    left_label = "Abundance-\nassociated\nspecies",
-    right_label = "Species not\nassociated by\nabundance"
-  )
-  
-  draw_two_slice_pie(
     snp_counts,
-    panel_label = "b",
+    panel_label = "SNPs",
     left_label = "SNPs in species\nassociated by\nabundance",
     right_label = "SNPs in species\nnot associated\nby abundance"
+  )
+
+  draw_two_slice_pie(
+    species_counts,
+    panel_label = "Species",
+    left_label = "Abundance-\nassociated\nspecies",
+    right_label = "Species not\nassociated by\nabundance"
   )
 }
 

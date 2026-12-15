@@ -15,9 +15,10 @@ suppressPackageStartupMessages({
 
 script <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE)[1])
 code_dir <- dirname(normalizePath(script, mustWork = TRUE))
-project <- dirname(dirname(dirname(code_dir)))
+project <- dirname(dirname(code_dir))
+workbooks <- file.path(project, "inputs", c("Additional file 2.xlsx", "Supplementary_Tables_S1-S8.xlsx"))
 defaults <- c(
-  file.path(project, "\u8bfe\u9898\u9644\u8868_s1-s10.xlsx"),
+  if (file.exists(workbooks[1])) workbooks[1] else workbooks[2],
   file.path(code_dir, "phylogeny_460.nwk"),
   file.path(code_dir, "taxonomy_460.tsv"),
   file.path(code_dir, "generated")
@@ -26,6 +27,7 @@ args <- commandArgs(TRUE)
 stopifnot(length(args) <= length(defaults))
 if (length(args)) defaults[seq_along(args)] <- args
 workbook <- defaults[1]
+if (!file.exists(workbook)) stop("Pass the S1-S8 workbook as the first argument or put Additional file 2.xlsx in inputs/.")
 tree <- ape::read.tree(defaults[2])
 tax <- read.delim(defaults[3], fileEncoding = "UTF-8-BOM", stringsAsFactors = FALSE)
 out <- defaults[4]

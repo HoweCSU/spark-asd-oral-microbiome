@@ -3,11 +3,10 @@ import math
 from pathlib import Path
 
 import pymupdf as fitz
-from PIL import Image, ImageChops
 
 from typeset_main_figures_1124 import (
-    BLACK, BLUE, FONTS, RED, WHITE, WIDTH, funnel, label, manhattan, pie,
-    read_s4, register, render_png, species_label,
+    BLACK, BLUE, FONTS, RED, WHITE, WIDTH, label, top_panels,
+    register, render_png, species_label,
 )
 
 
@@ -55,26 +54,12 @@ def draw_species_panel(p, counts, header):
     return header
 
 
-def build_fig2(root, workbook, reference, out):
-    orig = root / 'Fig2/Fig2_combined.pdf'
-    with fitz.open(orig) as old, fitz.open(reference) as baseline, fitz.open() as pdf:
+def build_fig2(root, workbook, out):
+    with fitz.open() as pdf:
         p = pdf.new_page(width=WIDTH, height=702)
         register(p)
-        funnel(p)
-        label(p, 175, 14, 'd', 8, style='arial-bold')
-        pie(p, 257, 56, 66, 17, 'Validated SNPs (n = 66)', 'In species', 181)
-        pie(p, 427, 56, 34, 11, 'SNP-carrying species (n = 34)', '', 356)
-        _, top = manhattan(p, old[0])
-        header = draw_species_panel(p, read_s4(workbook), top + 18)
-        clip = fitz.Rect(0, 0, WIDTH, header - 9)
-        before = baseline[0].get_pixmap(dpi=144, clip=clip)
-        after = p.get_pixmap(dpi=144, clip=clip)
-        assert (before.width, before.height) == (after.width, after.height)
-        a, b = (Image.frombytes('RGB', (z.width, z.height), z.samples) for z in (before, after))
-        diff = ImageChops.difference(a, b)
-        # Changing the canvas height can shift antialiasing by a fraction of a pixel.
-        channels = sum(diff.histogram()[1:256]) + sum(diff.histogram()[257:512]) + sum(diff.histogram()[513:768])
-        assert channels / (3 * before.width * before.height) < 0.003, (diff.getbbox(), channels)
+        _, top, counts = top_panels(p, root, workbook)
+        draw_species_panel(p, counts, top + 18)
         pdf.save(out, garbage=4, deflate=True)
 
 
@@ -128,7 +113,7 @@ def check_rotated_labels(page):
 def main(root, workbook, previous, out):
     out.mkdir(parents=True, exist_ok=True)
     fig2 = out / 'Fig2.pdf'
-    build_fig2(root, workbook, previous.with_name('Fig2.pdf'), fig2)
+    build_fig2(root, workbook, fig2)
     replace_fig2(previous, fig2, out / 'Main_Figures_Combined.pdf')
     render_png(fig2, out / 'Fig2_600dpi.png', 600)
     with fitz.open(fig2) as d:

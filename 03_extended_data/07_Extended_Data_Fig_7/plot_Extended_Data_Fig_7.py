@@ -1,100 +1,64 @@
-import pandas as pd
-import numpy as np
+"""Plot all random-set counts, not individual discovery MWAS records."""
+
+import argparse
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import os   # Create output directories and resolve paths
+import numpy as np
+import pandas as pd
 
-plt.rcParams['font.family'] = 'Arial'
-plt.rcParams['font.size'] = 12
 
-file_path = r"inputs/discovery_snp_mwas.tsv"
-data = pd.read_csv(file_path, sep='\t')
-
-significant_counts = data['significant_count']
-
-# ---------------------------
-# Piecewise x-axis transformation
-# 0–5   → 0–1
-# 5–40  → 1–2
-# 40–60 → 2–3
-# Above 60, extrapolate using the 40-60 segment.
-# ---------------------------
 def transform_x(x):
-    x = np.array(x)
-    out = np.zeros_like(x, dtype=float)
+    """Retain the piecewise axis used for the random-set comparison."""
+    x = np.asarray(x, dtype=float)
+    return np.where(x <= 5, x / 5, np.where(x <= 40, 1 + (x - 5) / 35, 2 + (x - 40) / 20))
 
-    mask1 = (x >= 0) & (x <= 5)
-    out[mask1] = x[mask1] / 5
 
-    mask2 = (x > 5) & (x <= 40)
-    out[mask2] = 1 + (x[mask2] - 5) / 35
+def count_events(values):
+    values = np.asarray(values, dtype=float)
+    if (not values.size or not np.isfinite(values).all() or (values < 0).any()
+            or (values != np.floor(values)).any()):
+        raise ValueError("Expected nonnegative integer counts, one per random set.")
+    return np.unique(values.astype(int), return_counts=True)
 
-    mask3 = (x > 40)
-    out[mask3] = 2 + (x[mask3] - 40) / 20
 
-    return out
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True, help="TSV with significant_count")
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs/extended_data"))
+    parser.add_argument("--observed", type=int, default=66, help="Observed validated count")
+    parser.add_argument("--expected-sets", type=int, help="Check the number of random sets")
+    args = parser.parse_args()
+    data = pd.read_csv(args.input, sep="\t", usecols=["significant_count"])
+    x, counts = count_events(data["significant_count"])
+    if args.observed < 0 or (args.expected_sets is not None and counts.sum() != args.expected_sets):
+        parser.error("Check the observed count and the number of random sets.")
+    print(f"Random sets: {counts.sum():,}; at or above observed: {counts[x >= args.observed].sum():,}")
+    plt.rcParams.update({"font.family": "Arial", "font.size": 12, "pdf.fonttype": 42})
+    fig, ax = plt.subplots(figsize=(10, 6))
+    pos = transform_x(x)
+    # Widths must change with the axis scale so that adjacent counts do not overlap.
+    ax.bar(pos, counts, width=transform_x(x + 1) - pos, align="edge", color="blue",
+           edgecolor="none", label="Random SNP sets")
+    ax.axvline(float(transform_x(args.observed)), color="red", linestyle="--", linewidth=2,
+               label="Observed validated SNPs")
+    end = max(args.observed, int(x.max()))
+    ticks = sorted({0, args.observed, *[t for t in (5, 40, 60, end)
+                                     if t <= end and abs(transform_x(t) - transform_x(args.observed)) > 0.16]})
+    ax.set_xticks(transform_x(ticks), ticks)
+    ax.set_xlim(0, float(transform_x(end + 1)) + 0.08)
+    ax.set_ylim(0, counts.max() * 1.1)
+    ax.set_xlabel("Number of significant SNPs")
+    ax.set_ylabel("Number of random sets")
+    ax.legend(loc="lower right", bbox_to_anchor=(1.0, 1.02), frameon=False)
+    fig.tight_layout()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    for ext in ("png", "pdf"):
+        fig.savefig(args.output_dir / f"Extended Data Fig. 7.{ext}", dpi=600, bbox_inches="tight")
+    plt.close(fig)
 
-# histogram
-counts, bins = np.histogram(significant_counts, bins=np.arange(0, 61, 1))
-x_positions = np.arange(0, 60)
 
-x_transformed = transform_x(x_positions)
-
-# ---------------------------
-# Plot the histogram
-# ---------------------------
-fig, ax = plt.subplots(figsize=(10, 6))
-
-# Use the bin width in transformed coordinates for adjacent bars.
-bar_width = transform_x(1) - transform_x(0)
-
-ax.bar(x_transformed, counts,
-       width=bar_width,
-       align='edge',
-       color='blue',
-       edgecolor='none',
-       label='Random SNP Choice')
-
-# Observed count (66)
-ax.axvline(transform_x(66), color='red', linestyle='--', linewidth=2,
-           label='MWAS Replication')
-
-# Axis settings
-xticks_real = [0, 5, 40, 60, 66]
-xticks_display = transform_x(xticks_real)
-
-ax.set_xticks(xticks_display)
-ax.set_xticklabels(xticks_real)
-
-ax.set_xlim(0, transform_x(66))
-ax.set_ylim(0, max(counts) * 1.1)
-
-ax.set_xlabel("Number of Significant SNPs")
-ax.set_ylabel("Number of Events")
-ax.set_title("Significant SNP Count Distribution")
-
-# Legend
-ax.legend(loc='lower right',
-          bbox_to_anchor=(1.0, 1.02),
-          borderaxespad=0,
-          frameon=False)
-
-# Plot borders
-for spine in ax.spines.values():
-    spine.set_color('black')
-    spine.set_linewidth(1)
-
-plt.tight_layout()
-
-# ---------------------------
-# Export high-resolution figures
-# ---------------------------
-output_dir = r"outputs/extended_data"
-os.makedirs(output_dir, exist_ok=True)  # Create the output directory if needed
-
-png_path = os.path.join(output_dir, "Extended Data Fig. 7.png")
-pdf_path = os.path.join(output_dir, "Extended Data Fig. 7.pdf")
-
-plt.savefig(png_path, dpi=600, bbox_inches='tight')
-plt.savefig(pdf_path, bbox_inches='tight')  # Export the vector PDF
-
-plt.show()
+if __name__ == "__main__":
+    main()

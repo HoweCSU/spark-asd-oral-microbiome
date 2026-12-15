@@ -3,13 +3,13 @@
 Examples
 --------
 python plot_Extended_Data_Fig_6.py
+python plot_Extended_Data_Fig_6.py --input "Additional file 2.xlsx"
 python plot_Extended_Data_Fig_6.py --input "validated_snp_effect_sizes.tsv"
 """
 
 from __future__ import annotations
 
 import argparse
-import re
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -38,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--input",
         type=Path,
-        help="Tab-delimited file containing the 66 replicated SNPs.",
+        help="S1-S8 workbook (sheet S4_SNP_MWAS) or TSV of 66 validated SNPs.",
     )
     parser.add_argument(
         "--output-dir",
@@ -56,31 +56,24 @@ def find_input_file(explicit_path: Path | None) -> Path:
             raise FileNotFoundError(f"Input file does not exist: {path}")
         return path
 
-    search_roots = [
-        Path(__file__).resolve().parent,
-        Path.cwd(),
-        Path.home() / "Desktop",
-    ]
-    pattern = re.compile(r"^66.*snp.*\.txt$", re.IGNORECASE)
-    matches: list[Path] = []
-    seen: set[Path] = set()
-    for root in search_roots:
-        if not root.exists():
-            continue
-        for path in root.rglob("*.txt"):
-            resolved = path.resolve()
-            if pattern.search(path.name) and resolved not in seen:
-                matches.append(resolved)
-                seen.add(resolved)
-    if not matches:
-        raise FileNotFoundError(
-            "Could not find the replicated-SNP file. Pass it explicitly with --input."
-        )
-    return sorted(matches, key=lambda p: (len(p.parts), str(p)))[0]
+    inputs = Path(__file__).resolve().parents[2] / "inputs"
+    for name in ("Additional file 2.xlsx", "Supplementary_Tables_S1-S8.xlsx"):
+        path = inputs / name
+        if path.is_file():
+            return path
+    raise FileNotFoundError("Provide --input or place Additional file 2.xlsx in inputs/.")
 
 
 def load_data(path: Path) -> pd.DataFrame:
-    data = pd.read_csv(path, sep="\t")
+    if path.suffix.lower() == ".xlsx":
+        data = pd.read_excel(path, sheet_name="S4_SNP_MWAS", header=4)
+        validated = data["Validation"].astype(str).str.strip().str.lower().isin(["true", "1", "1.0"])
+        data = data.loc[validated].rename(columns={
+            "Discovery_Coefficient": "coef_discovery",
+            "Validation_Coefficient": "coef_validation",
+        })
+    else:
+        data = pd.read_csv(path, sep="\t")
     required = {"SNP", "coef_discovery", "coef_validation"}
     missing = required.difference(data.columns)
     if missing:
@@ -89,10 +82,11 @@ def load_data(path: Path) -> pd.DataFrame:
     data = data.copy()
     for column in ("coef_discovery", "coef_validation"):
         data[column] = pd.to_numeric(data[column], errors="coerce")
-    data = data.dropna(subset=["SNP", "coef_discovery", "coef_validation"])
-    data = data.drop_duplicates(subset="SNP", keep="first")
-    if data.empty:
-        raise ValueError("No valid SNP rows remain after numeric conversion.")
+    identifiers = data["SNP"].fillna("").astype(str).str.strip()
+    if len(data) != 66 or identifiers.eq("").any() or identifiers.nunique() != 66:
+        raise ValueError("Expected exactly 66 distinct validated SNPs.")
+    if not np.isfinite(data[["coef_discovery", "coef_validation"]].to_numpy(dtype=float)).all():
+        raise ValueError("Missing or invalid coefficient for a validated SNP.")
     return data
 
 

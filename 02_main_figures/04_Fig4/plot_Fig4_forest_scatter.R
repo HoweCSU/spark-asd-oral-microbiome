@@ -12,8 +12,13 @@ args <- args[args != '--prepare-only']
 script_arg <- commandArgs()[grepl('^--file=', commandArgs())]
 script_dir <- if (length(script_arg)) dirname(sub('^--file=', '', script_arg[1])) else getwd()
 out_dir <- if (length(args)) args[1] else script_dir
-data <- read_csv(file.path(out_dir, 'Fig3_four_panel_source_data.csv'), show_col_types = FALSE)
-associations <- read_csv(file.path(out_dir, 'Fig3_four_panel_model_results.csv'), show_col_types = FALSE) %>%
+panel_file <- function(suffix) {
+  paths <- file.path(out_dir, paste0(c("Fig4", "Fig3"), "_four_panel_", suffix, ".csv"))
+  if (!any(file.exists(paths))) stop("Missing Fig. 4 input: ", suffix)
+  paths[which(file.exists(paths))[1]]
+}
+data <- read_csv(panel_file("source_data"), show_col_types = FALSE)
+associations <- read_csv(panel_file("model_results"), show_col_types = FALSE) %>%
   mutate(Phenotype = factor(Phenotype, levels = c('SCQ_communication', 'Adaptive_behavior'))) %>%
   arrange(Phenotype, Discovery_P_value) %>% mutate(Phenotype = as.character(Phenotype))
 snp_order <- unique(associations$SNP)
@@ -111,7 +116,7 @@ make_scatter <- function(dataset, tag) {
     annotate('text', x = .025, y = 105, hjust = 0,
              label = stat_math(st$N, st$Pearson_r, st$Pearson_P), parse = TRUE,
              family = font_family, size = 2.30, colour = 'black') +
-    annotate('text', x = .025, y = 13.5, hjust = 0, label = 'NZ_CP012541.1-729323',
+    annotate('text', x = .025, y = 13.5, hjust = 0, label = as.character(d$SNP[1]),
              family = font_family, size = 2.25, colour = 'black') +
     scale_x_continuous(breaks = seq(0, 1, .2), labels = scales::label_number(accuracy = .1),
                        expand = expansion(add = .015)) +

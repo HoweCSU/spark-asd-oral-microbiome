@@ -10,6 +10,9 @@ Use --write-tables to export both compressed tables. Use --interactive to drag g
 
 import argparse
 import gzip
+import hashlib
+import json
+import os
 import sys
 from pathlib import Path
 
@@ -22,19 +25,17 @@ import pandas as pd
 from matplotlib import gridspec
 from matplotlib.ticker import FuncFormatter
 
-DEFAULT_INPUT = Path("inputs/discovery_snp_mwas.tsv")
-ORIGINAL_N = 9_416_462  # Displayed SNP count. Expected quantiles use the number of valid P values.
+DEFAULT_INPUT = Path(os.environ.get("MWAS_INPUT_TSV", "inputs/discovery_snp_mwas.tsv"))
 FIGURE_IN = 7.3
 PNG_DPI = 600
 JOIN, TAIL_SCALE = 10.0, 0.74  # Compression above the Q-Q axis join
 
 # Manhattan plot settings
 ALPHA = 0.05
-P_CLIP_LOWER = MIN_P_KEEP = 1e-300
-PLOT_P_MAX = 1.0
 SPLIT_NEGLOG = 18.0
 UPPER_VISUAL_RATIO = 0.618
 MAX_Y = SPLIT_NEGLOG * (1.0 + UPPER_VISUAL_RATIO)
+ZERO_Y = MAX_Y + 1.25  # Reserved for exact zero outputs, not a numeric significance level.
 TAXONOMY = ["Class", "Order", "Family", "Genus", "Species"]
 CHUNK_SIZE = 200_000
 
@@ -55,9 +56,11 @@ def compress_neglogp(neglogp, split=SPLIT_NEGLOG, upper_ratio=UPPER_VISUAL_RATIO
 
 def p_to_y(p_values):
     p_values = np.asarray(p_values, dtype=float)
-    p_values = np.clip(p_values, P_CLIP_LOWER, 1.0)
-    neglogp = -np.log10(p_values)
-    return compress_neglogp(neglogp, split=SPLIT_NEGLOG, upper_ratio=UPPER_VISUAL_RATIO)
+    with np.errstate(divide="ignore"):
+        neglogp = -np.log10(p_values)
+    y = compress_neglogp(neglogp)
+    y[p_values == 0] = ZERO_Y
+    return y
 
 
 def y_to_p(y_values):
@@ -72,6 +75,8 @@ def y_to_p(y_values):
 
 
 def sci_tick_formatter(y, pos):
+    if y == ZERO_Y:
+        return "P = 0"
     p = float(y_to_p([y])[0])
     if p <= 0 or not np.isfinite(p):
         return ""
@@ -90,8 +95,10 @@ def format_sci_times_10(p, decimals=1):
 
 
 
-def read_inputs(path, gene_path):
+def read_inputs(path, gene_path, expected_count=None):
     labels = pd.read_csv(gene_path, sep="\t", dtype=str)
+    if labels["SNP"].isna().any() or labels["SNP"].duplicated().any():
+        raise ValueError("Missing or duplicate SNP in the gene annotation table.")
     gene_map = dict(zip(labels["SNP"], labels["gene"]))
     categorical = TAXONOMY + ["scaffold"]
     columns = ["scaffold", "position", "pvalue"] + TAXONOMY
@@ -102,19 +109,23 @@ def read_inputs(path, gene_path):
     frame["position"] = pd.to_numeric(frame["position"], errors="coerce")
     frame["pvalue"] = pd.to_numeric(frame["pvalue"], errors="coerce")
     p = frame["pvalue"].to_numpy(dtype=float)
-    positive = (p > 0) & np.isfinite(p)
-    valid_n = np.count_nonzero(positive)
-    qq_p = np.sort(p[positive & (p <= 1)])
-    if not qq_p.size or qq_p.size > ORIGINAL_N:
-        raise ValueError("The valid positive P-value count does not match the configured SNP count.")
-    bonf_p = ALPHA / valid_n
-    print(f"Input rows: {len(p):,}; zero P values: {np.count_nonzero(p == 0):,}; "
-          f"Q-Q ranks: {qq_p.size:,}; Bonferroni = 0.05/{valid_n:,} = {bonf_p:.10g}")
+    if not p.size or (expected_count is not None and len(p) != expected_count):
+        raise ValueError(f"Found {len(p):,} input rows; expected {expected_count or 'a nonempty table'}.")
+    invalid = int(np.count_nonzero(~np.isfinite(p) | (p < 0) | (p > 1)))
+    if invalid:
+        raise ValueError(f"{invalid:,} missing or invalid P values. Supply the complete MWAS table.")
+    pos = frame["position"].to_numpy()
+    if (frame["scaffold"].isna().any() or not np.isfinite(pos).all()
+            or (pos < 0).any() or (pos != np.floor(pos)).any()):
+        raise ValueError("Missing or invalid scaffold or position.")
+    frame["position"] = pos.astype(np.int64)
+    if frame.duplicated(["scaffold", "position"]).any():
+        raise ValueError("Duplicate scaffold-position pairs; supply one row per tested SNP.")
+    qq_p = np.sort(p)
+    bonf_p = ALPHA / len(p)
+    print(f"Input rows: {len(p):,}; reported zeros: {np.count_nonzero(p == 0):,}; "
+          f"Bonferroni = 0.05/{len(p):,} = {bonf_p:.10g}")
 
-    # Exclude rows without coordinates and nonfinite P values or values below 1e-300.
-    keep = np.isfinite(frame["position"]) & frame["scaffold"].notna() & np.isfinite(p) & (p >= MIN_P_KEEP)
-    frame = frame.loc[keep].copy()
-    frame["position"] = frame["position"].astype(np.int64)
     # Build SNP IDs only for candidates to limit memory use.
     positions = {int(key.rsplit("-", 1)[1]) for key in gene_map}
     candidate = frame["position"].isin(positions)
@@ -122,9 +133,10 @@ def read_inputs(path, gene_path):
     frame["is_validation"] = False
     frame.loc[candidate, "is_validation"] = ids.isin(gene_map).to_numpy()
     frame["is_sig"] = frame["pvalue"] < bonf_p
-    frame = frame.loc[(frame["pvalue"] <= PLOT_P_MAX) | frame["is_sig"] | frame["is_validation"]]
-    if frame.empty:
-        raise ValueError("No sites can be plotted in the Manhattan plot.")
+    if frame["is_validation"].sum() != len(gene_map):
+        raise ValueError("Some annotated SNPs are absent from the MWAS input.")
+    if (frame["is_validation"] & ~frame["is_sig"]).any():
+        raise ValueError("Annotated SNPs include sites below the required discovery significance.")
     frame = frame.sort_values(TAXONOMY + ["scaffold", "position"], ignore_index=True)
     frame["x"] = np.arange(len(frame))
     frame["y_plot"] = p_to_y(frame["pvalue"].to_numpy())
@@ -136,7 +148,7 @@ def read_inputs(path, gene_path):
 def export_tables(frame, output_dir):
     """Write two optional tables, generating SNP IDs and derived columns in chunks."""
     base_cols = ["scaffold", "position", "pvalue"] + TAXONOMY + ["SNP", "is_validation", "is_sig"]
-    for significant_only, name in [(False, "plot_subset"), (True, "significant")]:
+    for significant_only, name in [(False, "all_sites"), (True, "significant")]:
         rows = frame.loc[frame["is_sig"]] if significant_only else frame
         out = output_dir / ("snp_n455_maf_99_nomiss_bonf_" + name + "_style_matched.tsv.gz")
         with gzip.open(out, "wt", encoding="utf-8", newline="", compresslevel=4) as handle:
@@ -145,9 +157,9 @@ def export_tables(frame, output_dir):
                 part["SNP"] = part["scaffold"].astype(str) + "-" + part["position"].astype(str)
                 cols = base_cols
                 if not significant_only:
-                    part["P_clip"] = part["pvalue"].clip(lower=P_CLIP_LOWER)
-                    part["neglogp"] = -np.log10(part["P_clip"])
-                    cols = base_cols + ["P_clip", "neglogp", "y_plot", "x"]
+                    with np.errstate(divide="ignore"):
+                        part["neglogp"] = -np.log10(part["pvalue"])
+                    cols = base_cols + ["neglogp", "y_plot", "x"]
                 part.to_csv(handle, sep="\t", columns=cols, index=False, header=(start == 0))
         print(f"Wrote {out}")
 
@@ -185,28 +197,38 @@ def smooth_y(z):
 
 
 def prepare_qq(p):
-    # Compute both quantiles from all valid P values, then merge overlapping markers.
+    """Use every sorted P value, including ties and values reported as zero."""
+    if not p.size or not np.isfinite(p).all() or p[0] < 0 or p[-1] > 1 or (p[1:] < p[:-1]).any():
+        raise ValueError("Expected sorted P values in [0, 1].")
     expected = -np.log10(np.arange(1, p.size + 1, dtype=np.float64) / p.size)
-    observed = -np.log10(p)
-    y = smooth_y(observed)
-    xmax = np.ceil(expected[0] * 10) / 10 + 0.15
+    zeros = int(np.searchsorted(p, 0, side="right"))
     ticks = [0, 2, 4, 6, 8, 10, 20, 40, 80, 160, 320]
-    while ticks[-1] < max(observed[0], xmax):
-        ticks.append(2 * ticks[-1])
-    ymax = float(smooth_y(ticks[-1])) * 1.015
-
-    # Keep one point per grid cell; each cell is less than a quarter of an output pixel wide and high.
-    grid = int(np.ceil(FIGURE_IN * PNG_DPI * 4))
-    col = np.floor(expected / xmax * grid).astype(np.int32)
-    row = np.floor(y / ymax * grid).astype(np.int32)
-    keep = np.empty(p.size, dtype=bool)
-    keep[0] = True
-    keep[1:] = (col[1:] != col[:-1]) | (row[1:] != row[:-1])
-    keep[-1] = True
-    return expected[keep], y[keep], xmax, ymax, ticks
+    y = np.empty_like(expected)
+    y[zeros:] = smooth_y(-np.log10(p[zeros:]))
+    upper = float(smooth_y(ticks[-1]))
+    if zeros:
+        upper += 0.65
+        y[:zeros] = upper
+    xmax = np.ceil(expected[0] * 10) / 10 + 0.15
+    return expected, y, xmax, upper + 0.25, ticks
 
 
-def draw_qq_and_save(x, y, xmax, ymax, ticks, output_dir):
+def draw_points(ax, x, y, *, label=None, **style):
+    """Rasterize only the dense point layer. Do not thin, bin or merge markers."""
+    if len(x) != len(y):
+        raise ValueError("Mismatched x/y lengths.")
+    drawn = 0
+    for start in range(0, len(x), CHUNK_SIZE):
+        part = slice(start, start + CHUNK_SIZE)
+        line, = ax.plot(x[part], y[part], linestyle="none", marker="o", rasterized=True,
+                        label=label if start == 0 else "_nolegend_", **style)
+        drawn += len(line.get_xdata())
+    if drawn != len(x):
+        raise RuntimeError("Point count mismatch.")
+    return drawn
+
+
+def draw_qq_and_save(x, y, xmax, ymax, ticks, output_dir, zeros=0):
     plt.rcParams.update({
         "font.family": "sans-serif",
         "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
@@ -220,13 +242,16 @@ def draw_qq_and_save(x, y, xmax, ymax, ticks, output_dir):
     ref = np.linspace(0, xmax, 1001)
     ax.plot(ref, smooth_y(ref), color="#D73027", linewidth=0.9,
             linestyle=(0, (5, 4)), zorder=1)
-    ax.plot(x, y, linestyle="none", marker="o", markersize=1.35,
-            markeredgewidth=0, color="#171717", zorder=2)
+    count = draw_points(ax, x, y, markersize=1.35, markeredgewidth=0, color="#171717", zorder=2)
     ax.set_xlim(0, xmax)
     ax.set_ylim(0, ymax)
     ax.set_xticks(np.arange(int(xmax) + 1))
-    ax.set_yticks(smooth_y(ticks))
-    ax.set_yticklabels([str(t) for t in ticks])
+    positions = list(smooth_y(ticks))
+    labels = [str(t) for t in ticks]
+    if zeros:
+        positions.append(y[0])
+        labels.append("P = 0")
+    ax.set_yticks(positions, labels)
     ax.set_xlabel(r"Expected $-\log_{10}(P)$", fontsize=12.6, labelpad=10)
     ax.set_ylabel(r"Observed $-\log_{10}(P)$", fontsize=12.6, labelpad=13)
     ax.tick_params(direction="out", length=4, width=0.65, colors="#171717",
@@ -234,7 +259,7 @@ def draw_qq_and_save(x, y, xmax, ymax, ticks, output_dir):
     for spine in ax.spines.values():
         spine.set_linewidth(0.65)
         spine.set_color("#171717")
-    ax.text(0.035, 0.965, f"SNP count = {ORIGINAL_N:,}",
+    ax.text(0.035, 0.965, f"SNP count = {count:,}",
             transform=ax.transAxes, ha="left", va="top", fontsize=9.8)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -320,8 +345,11 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
         height_ratios=[4, 0.06, 0.12, 0.12, 0.12, 0.12, 0.12],
     )
     ax_main = fig.add_subplot(gs[0])
-    ax_main.set_xlim(-10, df_plot["x"].max() + 10)
-    ax_main.set_ylim(0, MAX_Y + 0.55)  # Leave enough headroom for stars near the upper limit.
+    margin = max(1, len(df_plot) * 0.008)
+    ax_main.set_xlim(-margin, df_plot["x"].max() + margin)
+    zeros = int(df_plot["pvalue"].eq(0).sum())
+    top = ZERO_Y if zeros else MAX_Y
+    ax_main.set_ylim(0, top + 0.7)
 
     # Group definition aligned to reference style.
     validation_group = df_plot.loc[df_plot["is_validation"]].copy()
@@ -329,6 +357,8 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
     non_validation_sig_group = df_plot.loc[(~df_plot["is_validation"]) & df_plot["is_sig"], ["x", "y_plot"]]
     non_validation_nonsig_group = df_plot.loc[(~df_plot["is_validation"]) & (~df_plot["is_sig"]), ["x", "y_plot"]]
 
+    if len(validation_group) + len(non_validation_sig_group) + len(non_validation_nonsig_group) != len(df_plot):
+        raise RuntimeError("Manhattan marker count mismatch.")
     print(f"Validation SNP count in plot: {len(validation_group)}")
     print(f"Non-validation Bonf-significant count in plot: {len(non_validation_sig_group)}")
     print(f"Non-validation non-significant count in plot: {len(non_validation_nonsig_group)}")
@@ -350,11 +380,10 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
     # Then deep black non-significant points.
     if len(non_validation_nonsig_group) > 0:
         # Reuse a round marker for efficient rendering of nonsignificant sites.
-        ax_main.plot(non_validation_nonsig_group["x"].to_numpy(),
+        draw_points(ax_main, non_validation_nonsig_group["x"].to_numpy(),
                      non_validation_nonsig_group["y_plot"].to_numpy(),
-                     linestyle="none", marker="o", markersize=np.sqrt(8), color="black",
-                     markeredgewidth=0.2, label="Non-significant SNPs", zorder=3,
-                     rasterized=True)
+                     markersize=np.sqrt(8), color="black",
+                     markeredgewidth=0.2, label="Non-significant SNPs", zorder=3)
 
     # Validation SNPs as bold black stars with red gene labels.
     if len(validation_group) > 0:
@@ -379,7 +408,7 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
         color="red",
         linestyle="--",
         linewidth=1,
-        label=rf"Bonferroni (p={format_sci_times_10(bonf_p, decimals=1)})",
+        label=rf"Bonferroni (p={format_sci_times_10(bonf_p, decimals=2)})",
     )
 
     ax_main.set_ylabel("P value", fontsize=12, fontfamily="Arial")
@@ -391,6 +420,8 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
     tick_ps = [10.0 ** exp for exp in tick_exponents]
     tick_ys = [float(p_to_y([p])[0]) for p in tick_ps]
     tick_ys = [y for y in tick_ys if 0 <= y <= MAX_Y]
+    if zeros:
+        tick_ys.append(ZERO_Y)
     ax_main.set_yticks(tick_ys)
     ax_main.yaxis.set_major_formatter(FuncFormatter(sci_tick_formatter))
 
@@ -428,7 +459,7 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
     taxonomic_levels = ["Class", "Order", "Family", "Genus", "Species"]
     for i, lvl in enumerate([c for c in taxonomic_levels[::-1] if c in df_plot.columns]):
         ax_band = fig.add_subplot(gs[i + 2])
-        ax_band.set_xlim(df_plot["x"].min() if len(df_plot) > 0 else 0, df_plot["x"].max() if len(df_plot) > 0 else 1)
+        ax_band.set_xlim(ax_main.get_xlim())
         ax_band.set_ylim(0, 1)
         ax_band.axis("off")
 
@@ -457,11 +488,11 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
                         color="black",
                         fontfamily="Arial",
                     )
-        ax_band.text(-120, 0.5, lvl.capitalize(), va="center", ha="right", fontsize=10, weight="bold", fontfamily="Arial")
+        ax_band.text(-margin, 0.5, lvl.capitalize(), va="center", ha="right", fontsize=10, weight="bold", fontfamily="Arial")
 
     fig.subplots_adjust(left=0.09, right=0.985, top=0.925, bottom=0.045, hspace=0)
     annotate_validation_genes(ax_main, validation_group, validation_snp_to_gene,
-                              y_top=MAX_Y + 0.25, y_floor=bonf_y)
+                              y_top=top + 0.25, y_floor=bonf_y)
 
 
 
@@ -471,6 +502,15 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
             path = output_dir / f"manhattan.{ext}"
             fig.savefig(path, dpi=PNG_DPI, facecolor="white")
             print(f"Wrote {path.resolve()}")
+        summary = {
+            "tested": len(df_plot),
+            "markers": len(validation_group) + len(non_validation_sig_group) + len(non_validation_nonsig_group),
+            "reported_zeros": zeros,
+            "bonferroni_significant": int(df_plot["is_sig"].sum()),
+            "validated": sorted(validation_group["SNP"].tolist()),
+            "pdf_sha256": hashlib.sha256((output_dir / "manhattan.pdf").read_bytes()).hexdigest(),
+        }
+        (output_dir / "manhattan.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     try:
         save_manhattan()
@@ -488,6 +528,7 @@ def draw_manhattan(df_plot, bonf_p, validation_snp_to_gene, output_dir, interact
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT, help="Input TSV with taxonomy columns")
+    parser.add_argument("--expected-count", type=int, help="Fail if the input does not have this many unique SNPs")
     parser.add_argument("--genes", type=Path, help="Gene annotation TSV with SNP and gene columns (default: snp-gene.txt next to the input)")
     parser.add_argument("--outdir", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--write-tables", action="store_true", help="Also export the two gzip-compressed TSV files")
@@ -495,11 +536,12 @@ def main():
     args = parser.parse_args()
     args.outdir.mkdir(parents=True, exist_ok=True)
     gene_path = args.genes if args.genes else args.input.parent / "snp-gene.txt"
-    qq_p, frame, bonf_p, gene_map = read_inputs(args.input, gene_path)
+    qq_p, frame, bonf_p, gene_map = read_inputs(args.input, gene_path, args.expected_count)
     x, y, xmax, ymax, ticks = prepare_qq(qq_p)
     print(f"Q-Q plot: {x.size:,} markers; the interval 0-10 occupies {100 * JOIN / ymax:.2f}% of the plot height.")
     with plt.rc_context():
-        draw_qq_and_save(x, y, xmax, ymax, ticks, args.outdir)
+        draw_qq_and_save(x, y, xmax, ymax, ticks, args.outdir, int(np.count_nonzero(qq_p == 0)))
+    del qq_p, x, y
     if args.write_tables:
         export_tables(frame, args.outdir)
     with plt.rc_context({"font.family": "sans-serif", "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],

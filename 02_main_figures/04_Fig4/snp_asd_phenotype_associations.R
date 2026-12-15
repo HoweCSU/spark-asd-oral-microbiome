@@ -11,9 +11,12 @@ suppressPackageStartupMessages({
 })
 
 # --- Paths ---
-snp_folder <- "inputs/validation_snp_66"
+args <- commandArgs(trailingOnly = TRUE)
+positional <- setdiff(args, "--asd-only")
+dataset <- if (length(positional)) match.arg(positional[1], c("discovery", "validation")) else "validation"
+snp_folder <- file.path("inputs", paste0(dataset, "_snp_66"))
 phenotype_file <- "inputs/spark_scales_milestones_comorbidity.csv"
-output_folder <- "outputs/phenotype_validation"
+output_folder <- file.path("outputs", paste0("phenotype_", dataset))
 
 if (!dir.exists(output_folder)) {
   dir.create(output_folder, recursive = TRUE)
@@ -88,32 +91,19 @@ read_snp_file <- function(snp_file) {
   # Standardize the ID column
   possible_id_names <- c("spid", "SampleID", "Sample")
   found_id <- intersect(possible_id_names, names(snp_data))
-  if (length(found_id) > 0) {
-    names(snp_data)[names(snp_data) == found_id[1]] <- "spid"
-  } else {
-    names(snp_data)[1] <- "spid"
-  }
+  if (length(found_id) != 1L) stop("Expected one sample ID column in ", basename(snp_file))
+  names(snp_data)[names(snp_data) == found_id] <- "spid"
   snp_data$spid <- trimws(as.character(snp_data$spid))
-  
-  # Detect the MAF column, preferring exact matches
-  if ("MAF" %in% names(snp_data)) {
-    names(snp_data)[names(snp_data) == "MAF"] <- "MAF_current"
-  } else {
-    maf_idx <- grep("^MAF", names(snp_data))
-    if (length(maf_idx) > 0) {
-      names(snp_data)[maf_idx[1]] <- "MAF_current"
-    } else {
-      # Fall back to AF or FREQ if MAF is unavailable
-      alt <- grep("AF|FREQ", names(snp_data), ignore.case = TRUE, value = TRUE)
-      if (length(alt) > 0) {
-        names(snp_data)[names(snp_data) == alt[1]] <- "MAF_current"
-      } else {
-        return(NULL)
-      }
-    }
-  }
-  
-  snp_data$MAF_current <- safe_numeric(snp_data$MAF_current)
+  if (anyNA(snp_data$spid) || any(!nzchar(snp_data$spid)) || anyDuplicated(snp_data$spid))
+    stop("Missing or duplicate sample IDs in ", basename(snp_file))
+
+  # Never infer the tested allele from AF, FREQ or scaffold column names.
+  maf <- intersect(c("MAF", "MAF_current"), names(snp_data))
+  if (length(maf) != 1L) stop("Expected one explicit MAF column in ", basename(snp_file))
+  values <- safe_numeric(snp_data[[maf]])
+  if (any(is.na(values) & !is.na(snp_data[[maf]])) || any(values < 0 | values > 1, na.rm = TRUE))
+    stop("Invalid MAF in ", basename(snp_file))
+  snp_data$MAF_current <- values
   return(snp_data)
 }
 
@@ -121,9 +111,10 @@ read_snp_file <- function(snp_file) {
 # Read and preprocess phenotypes
 # ---------------------------
 phenotype_data <- read.csv(phenotype_file, stringsAsFactors = FALSE, check.names = FALSE)
-if ("spid" %in% names(phenotype_data)) {
-  phenotype_data$spid <- trimws(as.character(phenotype_data$spid))
-}
+if (!"spid" %in% names(phenotype_data)) stop("Phenotype input requires spid.")
+phenotype_data$spid <- trimws(as.character(phenotype_data$spid))
+if (anyNA(phenotype_data$spid) || any(!nzchar(phenotype_data$spid)) || anyDuplicated(phenotype_data$spid))
+  stop("Expected one phenotype record per participant.")
 
 # Convert continuous phenotypes to numeric values
 for (ph in continuous_phenotypes) {
@@ -149,6 +140,21 @@ perform_detailed_association_analysis <- function(snp_file, phenotype_data) {
     ))
   }
   
+  # Require ASD-only observations. Permit prefiltered inputs without a status column
+  # only when the caller explicitly declares that they already contain cases only.
+  status_sources <- Filter(function(d) "asd" %in% names(d), list(snp_data, phenotype_data))
+  if (!length(status_sources) && !"--asd-only" %in% args)
+    stop("Provide asd status or confirm prefiltered cases with --asd-only.")
+  for (source in status_sources) {
+    status <- toupper(trimws(as.character(source$asd)))
+    if (!all(status %in% c("TRUE", "FALSE", "1", "0", "ASD", "NON-ASD")))
+      stop("Unrecognized or missing ASD status.")
+    cases <- source$spid[status %in% c("TRUE", "1", "ASD")]
+    snp_data <- snp_data[snp_data$spid %in% cases, , drop = FALSE]
+  }
+  sex_names <- c("sex_male", "sex", "Sex", "SEX", "gender", "Gender")
+  if (any(sex_names %in% names(snp_data)))
+    phenotype_data <- phenotype_data[, !names(phenotype_data) %in% sex_names, drop = FALSE]
   merged_data <- merge(snp_data, phenotype_data, by = "spid", all = FALSE)
   if (nrow(merged_data) < 10) {
     return(list(

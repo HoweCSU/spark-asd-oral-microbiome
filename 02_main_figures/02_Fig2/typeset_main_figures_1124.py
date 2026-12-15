@@ -1,5 +1,5 @@
 import argparse
-import io
+import hashlib
 import json
 import math
 from collections import Counter, defaultdict
@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pymupdf as fitz
 from openpyxl import load_workbook
-from PIL import Image
 
 
 WIDTH = 183 / 25.4 * 72
@@ -41,27 +40,14 @@ def label(p, x, y, content, size=7.0, *, style='arial', align='left', color=BLAC
                   morph=(point, fitz.Matrix(angle)) if angle else None)
 
 
-def exponent(p, x, y, base, power, size, *, suffix='', align='left'):
-    regular = FONTS['arial']
-    exp_size = size * 0.80
-    base_w, suffix_w = [regular.text_length(t, fontsize=size) for t in (base, suffix)]
-    exp_w = regular.text_length(power, fontsize=exp_size)
-    if align == 'right':
-        x -= base_w + exp_w + suffix_w
-    label(p, x, y, base, size)
-    label(p, x + base_w, y - 2.6, power, exp_size)
-    if suffix:
-        label(p, x + base_w + exp_w, y, suffix, size)
-
-
 def polygon(p, coords, color):
     p.draw_polyline(coords, color=None, fill=color, closePath=True)
 
 
-def funnel(p):
+def funnel(p, totals):
     label(p, 10, 14, 'a', 8, style='arial-bold')
     widths = [145, 126, 107, 88, 70]
-    vals = ['9,416,462', '5,379', '477', '66']
+    vals = [f"{count:,}" for count in totals]
     descriptions = ['Prevalence-filtered SNPs', 'Bonferroni-significant SNPs',
                     'Lead SNPs after clumping', 'Validated SNPs']
     colors = [(0.09, 0.19, 0.29), (0.06, 0.47, 0.53), (0.93, 0.43, 0.32), (0.84, 0.65, 0.16)]
@@ -96,78 +82,13 @@ def pie(p, x, y, total, count, title, unit, legend_x):
         label(p, legend_x + 9.6, yy, s, size)
 
 
-def star(p, x, y, radius=3.5):
-    coords = []
-    for i in range(10):
-        a, r = math.pi * i / 5, radius if i % 2 == 0 else radius * 0.40
-        coords.append((x + r * math.sin(a), y - r * math.cos(a)))
-    polygon(p, coords, BLACK)
-
-
-def paste(p, region, source, clip):
-    pix = source.get_pixmap(matrix=fitz.Matrix(600 / 72, 600 / 72), clip=clip, alpha=False)
-    p.insert_image(region, stream=pix.tobytes('png'), keep_proportion=False)
-
-
-def insert_taxonomy(p, src, x0, y0, w, h):
-    # Recover the existing segments; lift only the old text using each segment's original colors.
-    src_bbox = fitz.Rect(68.0, 903.5, 837.0, 968.0)
-    scale = 600 / 72
-    pix = src.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=src_bbox, alpha=False)
-    strip = Image.frombytes('RGB', (pix.width, pix.height), pix.samples)
-    for top, bottom in [(916.2, 928.6), (929.0, 941.2), (941.8, 954.0), (954.6, 967.1)]:
-        py0 = round((top + 1.2 - src_bbox.y0) * scale)
-        py1 = round((bottom - 0.65 - src_bbox.y0) * scale)
-        sample = round((top + 0.5 - src_bbox.y0) * scale)
-        stripe = strip.crop((0, sample, strip.width, sample + 1))
-        strip.paste(stripe.resize((strip.width, py1 - py0), Image.Resampling.NEAREST), (0, py0))
-    png = io.BytesIO()
-    strip.save(png, 'PNG')
-    p.insert_image((x0, y0, x0 + w, y0 + h), stream=png.getvalue(), keep_proportion=False)
-    map_x = lambda x: x0 + (x - src_bbox.x0) * w / src_bbox.width
-    map_y = lambda y: y0 + (y - src_bbox.y0) * h / src_bbox.height
-    names = [
-        ('Species', 909.5, []),
-        ('Genus', 922.1, [(115.5, 'Actinomyces'), (170.5, 'Rothia'), (324, 'Streptococcus'),
-                           (452, 'Prevotella'), (755, 'Haemophilus')]),
-        ('Family', 935.0, [(129.0, 'Actinomycetaceae'), (324, 'Streptococcaceae'),
-                            (449, 'Prevotellaceae'), (749, 'Pasteurellaceae')]),
-        ('Order', 947.7, [(130.0, 'Actinomycetales'), (309, 'Lactobacillales'),
-                           (443, 'Bacteroidales'), (748, 'Pasteurellales')]),
-        ('Class', 960.7, [(131.0, 'Actinobacteria'), (292.5, 'Bacilli'), (443, 'Bacteroidia')]),
-    ]
-    for row, center_y, entries in names:
-        yy = map_y(center_y) + 2.35
-        label(p, x0 - 3.2, yy, row, 6.5, style='arial-bold', align='right')
-        for xx, taxon in entries:
-            label(p, map_x(xx), yy, taxon, 6.5, style='arial-italic', align='center')
-
-
-def manhattan(p, source):
+def manhattan(p, path):
+    # Embed the full newly exported panel. Never crop markers from a previous Fig. 2.
     label(p, 10, 133, 'b', 8, style='arial-bold')
-    lx, yy = 43, 132.0
-    p.draw_circle((lx + 1.4, yy - 2.4), 1.5, color=None, fill=(0.70, 0.70, 0.70))
-    label(p, lx + 8.3, yy, 'Significant SNPs', 7)
-    p.draw_circle((lx + 87, yy - 2.4), 1.35, color=None, fill=BLACK)
-    label(p, lx + 93, yy, 'Non-significant SNPs', 7)
-    star(p, lx + 184, yy - 2.1)
-    label(p, lx + 190.5, yy, 'Validated SNPs', 7)
-    p.draw_line((lx + 272, yy - 2.2), (lx + 283, yy - 2.2), color=(0.87, 0.0, 0.0), dashes='[2 1]', width=0.8)
-    exponent(p, lx + 286, yy, 'Bonferroni threshold (P = 5.31 \u00d7 10', '\u22129', 7, suffix=')')
-
-    src = fitz.Rect(68.0, 472.9, 837.1, 898.2)
-    x0, y0, x1 = 42.5, 140.3, WIDTH - 8.0
-    ht = src.height * ((x1 - x0) / src.width)
-    pbox = fitz.Rect(x0, y0, x1, y0 + ht)
-    paste(p, pbox, source, src)
-    for n in [0, 4, 8, 12, 16, 20, 28, 36, 60]:
-        yvalue = n if n <= 18 else 18 + 18 * 0.618 * (1 - math.exp(-(n - 18) / 18))
-        y = pbox.y1 - yvalue / (18 * 1.618 + 0.9) * pbox.height
-        p.draw_line((x0 - 2.4, y), (x0, y), width=0.6, color=BLACK)
-        exponent(p, x0 - 4.6, y + 2.35, '10', '0' if n == 0 else f'\u2212{n}', 7.2, align='right')
-    label(p, 13, pbox.y0 + pbox.height / 2 + 13, 'P value', 7.2, angle=90)
-    insert_taxonomy(p, source, pbox.x0, pbox.y1 + 4.0, pbox.width, 42.2)
-    return pbox, pbox.y1 + 46.2
+    with fitz.open(path) as source:
+        box = fitz.Rect(18, 116, WIDTH - 3, 446)
+        p.show_pdf_page(box, source, 0, keep_proportion=True)
+    return box, box.y1
 
 
 def species_label(raw):
@@ -182,21 +103,54 @@ def species_label(raw):
     return f'{parts[0][0]}. {" ".join(parts[1:])}'
 
 
-def read_s4(workbook):
+def read_summary(path, workbook):
+    summary = json.loads(path.with_suffix('.json').read_text(encoding='utf-8'))
+    if (summary['pdf_sha256'] != hashlib.sha256(path.read_bytes()).hexdigest()
+            or summary['markers'] != summary['tested']):
+        raise ValueError("Regenerate the full Manhattan PDF and its matching JSON together.")
     book = load_workbook(workbook, read_only=True, data_only=True)
-    counts = defaultdict(Counter)
-    n = 0
-    for row in book['S4_SNP_MWAS'].iter_rows(min_row=6, values_only=True):
-        if row[8] is True:
-            species, discovery, validation = row[1], row[4], row[9]
-            assert discovery * validation > 0
-            counts[species]['pos' if discovery > 0 else 'neg'] += 1
-            n += 1
-    book.close()
-    assert n == 66 and len(counts) == 34
-    assert sum(c['neg'] for c in counts.values()) == 50
-    assert sum(c['pos'] for c in counts.values()) == 16
-    return sorted(counts.items(), key=lambda item: (-item[1].total(), item[0]))
+    try:
+        s3 = book['S3_Species_Associations'].iter_rows(min_row=6, values_only=True)
+        abundance = {row[0]: row[9] for row in s3 if row[0]}
+        s4 = book['S4_SNP_MWAS'].iter_rows(min_row=6, values_only=True)
+        counts = defaultdict(Counter)
+        sites, validated = set(), set()
+        leads = 0
+        for row in s4:
+            if not row[0]:
+                continue
+            if row[0] in sites or row[1] not in abundance:
+                raise ValueError("Duplicate S4 SNP or S4 species missing from S3.")
+            sites.add(row[0])
+            leads += int(row[7] is True)
+            if row[8] is True:
+                if row[7] is not True or row[4] * row[9] <= 0:
+                    raise ValueError("Inconsistent lead or validation flag in S4.")
+                validated.add(row[0])
+                counts[row[1]]['pos' if row[4] > 0 else 'neg'] += 1
+    finally:
+        book.close()
+    if len(sites) != summary['bonferroni_significant'] or sorted(validated) != summary['validated']:
+        raise ValueError("The full MWAS panel and S4 do not agree. Check the input release.")
+    if any(not isinstance(abundance[s], bool) for s in counts):
+        raise ValueError("Missing or non-Boolean abundance validation flag.")
+    totals = [summary['tested'], len(sites), leads, len(validated)]
+    # This typesetting template is specific to the submitted panel layout.
+    if len(counts) != 34 or totals != [9416462, 5379, 477, 66]:
+        raise ValueError("Unexpected study counts. Review the new data before using this layout.")
+    return totals, counts, {s for s in counts if abundance[s]}
+
+
+def top_panels(p, root, workbook):
+    path = root / 'Fig2' / 'manhattan.pdf'
+    totals, counts, overlap = read_summary(path, workbook)
+    funnel(p, totals)
+    label(p, 175, 14, 'd', 8, style='arial-bold')
+    n_snps = sum(counts[s].total() for s in overlap)
+    pie(p, 257, 56, totals[-1], n_snps, f'Validated SNPs (n = {totals[-1]})', 'In species', 181)
+    pie(p, 427, 56, len(counts), len(overlap), f'SNP-carrying species (n = {len(counts)})', '', 356)
+    box, bottom = manhattan(p, path)
+    return box, bottom, sorted(counts.items(), key=lambda item: (-item[1].total(), item[0]))
 
 
 def species_panel(p, counts, y0):
@@ -234,24 +188,16 @@ def species_panel(p, counts, y0):
     return extents
 
 
-def fig2(old, workbook, destination):
-    original = fitz.open(old)
-    assert original[0].get_image_info()[0]['width'] == 7200
+def fig2(root, workbook, destination):
     d = fitz.open()
     p = d.new_page(width=WIDTH, height=HEIGHT_2)
     register(p)
-    funnel(p)
-    label(p, 175, 14, 'd', 8, style='arial-bold')
-    pie(p, 257, 56, 66, 17, 'Validated SNPs (n = 66)', 'In species', 181)
-    pie(p, 427, 56, 34, 11, 'SNP-carrying species (n = 34)', '', 356)
-    whole, y = manhattan(p, original[0])
-    counts = read_s4(workbook)
+    whole, y, counts = top_panels(p, root, workbook)
     left, right = species_panel(p, counts, y + 18.0)
     assert left[3] + 19 < p.rect.height, (left, HEIGHT_2)
     assert math.isclose(left[2] - left[0], right[2] - right[0], abs_tol=0.01)
     assert left[1] == right[1] and left[3] == right[3]
     d.save(destination, garbage=4, deflate=True)
-    original.close()
     d.close()
     return {'plot': list(whole), 'c_left': left, 'c_right': right, 'width_pt': WIDTH}
 
@@ -313,7 +259,7 @@ def render_png(src, dest, dpi):
 def main(root, workbook, out):
     out.mkdir(exist_ok=True)
     new2, new3 = out / 'Fig2.pdf', out / 'Fig3.pdf'
-    qa = fig2(root / 'Fig2/Fig2_combined.pdf', workbook, new2)
+    qa = fig2(root, workbook, new2)
     qa['Fig3_scale'] = fig3(root / 'Fig3/Fig3_600dpi.pdf', new3)
     pack(root / 'Main_Figures_Combined.pdf', new2, new3, out / 'Main_Figures_Combined.pdf')
     for i, dest in [(2, new2), (3, new3)]:

@@ -8,8 +8,8 @@ library(pheatmap)
 
 # ================= 1. Load and preprocess inputs =================
 
-sample_info_path <- "inputs/spark_validation_metadata.tsv"
-abundance_path <- "inputs/validation_abundance_116.tsv"
+sample_info_path <- Sys.getenv("MAASLIN2_METADATA_FILE", "inputs/spark_validation_metadata.tsv")
+abundance_path <- Sys.getenv("MAASLIN2_ABUNDANCE_FILE", "inputs/validation_abundance_116.tsv")
 
 sample_info <- read.table(
   sample_info_path,
@@ -30,6 +30,10 @@ abundance_data <- read.table(
 cat("Sample metadata dimensions:", dim(sample_info), "\n")
 cat("Abundance data dimensions:", dim(abundance_data), "\n")
 
+status <- toupper(trimws(as.character(sample_info$asd)))
+stopifnot(!anyDuplicated(sample_info$spid),
+          all(is.na(status) | status %in% c("TRUE", "FALSE", "1", "0", "ASD", "NON-ASD")))
+sample_info$asd <- ifelse(is.na(status), NA, status %in% c("TRUE", "1", "ASD"))
 sample_info <- sample_info %>%
   select(spid, asd, sex, age_at_registration_years) %>%
   rename(
@@ -39,7 +43,7 @@ sample_info <- sample_info %>%
     Age = age_at_registration_years
   ) %>%
   mutate(
-    ASD_status = factor(ASD_status, levels = c(FALSE, TRUE), labels = c("NT", "ASD")),
+    ASD_status = factor(ASD_status, levels = c(FALSE, TRUE), labels = c("non-ASD", "ASD")),
     Sex = factor(Sex, levels = c("Male", "Female")),
     Age = as.numeric(Age)
   ) %>%
@@ -94,8 +98,8 @@ cat("Aligned sample metadata dimensions:", dim(sample_info), "\n")
 
 # ================= 3. Fit the MaAsLin2 models =================
 
-output_dir <- "outputs/maaslin2_validation"
-fig_dir <- "outputs/extended_data"
+output_dir <- Sys.getenv("MAASLIN2_OUTPUT_DIR", "outputs/maaslin2_validation")
+fig_dir <- file.path(output_dir, "Figures")
 
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
@@ -105,7 +109,7 @@ fit_data <- Maaslin2(
   input_metadata = sample_info,
   output = output_dir,
   fixed_effects = c("ASD_status", "Age", "Sex"),
-  reference = c("ASD_status,NT", "Sex,Male"),
+  reference = c("ASD_status,non-ASD", "Sex,Male"),
   normalization = "TSS",
   transform = "LOG",
   analysis_method = "LM",
@@ -120,19 +124,22 @@ fit_data <- Maaslin2(
 
 # ================= 4. Extract and organize results =================
 
-all_results_file <- paste0(output_dir, "/all_results.tsv")
-
-if (!file.exists(all_results_file)) {
-  stop("MaAsLin2 output file all_results.tsv was not found.")
+write_results_tsv <- function(data, file) {
+  numeric_columns <- vapply(data, is.double, logical(1))
+  data[numeric_columns] <- lapply(data[numeric_columns], function(x) {
+    text <- sprintf("%.17g", x)
+    text[is.na(x)] <- NA_character_
+    text
+  })
+  write.table(data, file = file, sep = "\t", quote = FALSE, row.names = FALSE)
 }
 
-results <- read.table(
-  all_results_file,
-  header = TRUE,
-  sep = "\t",
-  stringsAsFactors = FALSE,
-  check.names = FALSE
-)
+# Serialize the fitted values directly, without a low-precision intermediate table.
+results <- fit_data$results
+if (!is.data.frame(results)) {
+  stop("MaAsLin2 did not return an in-memory results table.")
+}
+write_results_tsv(results, file.path(output_dir, "all_results_full_precision.tsv"))
 
 asd_results <- results %>%
   filter(metadata == "ASD_status") %>%
@@ -159,7 +166,7 @@ if (nrow(significant_species) > 0) {
 
 volcano_data <- asd_results %>%
   mutate(
-    log2FC = coef,
+    Maaslin2_coefficient = coef,
     log10qval = -log10(pmax(qval, .Machine$double.xmin)),
     Significance = case_when(
       qval < 0.05 & coef > 0 ~ "Positive",
@@ -180,17 +187,14 @@ volcano_data <- volcano_data %>%
     )
   )
 
-write.table(
+write_results_tsv(
   volcano_data,
-  file = paste0(output_dir, "/ASD_volcano_data.tsv"),
-  sep = "\t",
-  quote = FALSE,
-  row.names = FALSE
+  file = paste0(output_dir, "/ASD_volcano_data.tsv")
 )
 
-xmax <- max(abs(volcano_data$log2FC), na.rm = TRUE) * 1.05
+xmax <- max(abs(volcano_data$Maaslin2_coefficient), na.rm = TRUE) * 1.05
 
-volcano_plot <- ggplot(volcano_data, aes(x = log2FC, y = log10qval, color = Significance)) +
+volcano_plot <- ggplot(volcano_data, aes(x = Maaslin2_coefficient, y = log10qval, color = Significance)) +
   geom_point(alpha = 0.85, size = 4.5) +
   geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black", linewidth = 0.6) +
   geom_vline(xintercept = 0, linetype = "dashed", color = "black", linewidth = 0.6) +
@@ -238,7 +242,7 @@ volcano_plot <- ggplot(volcano_data, aes(x = log2FC, y = log10qval, color = Sign
 print(volcano_plot)
 
 ggsave(
-  paste0(fig_dir, "/Volcano_Plot_ASD_vs_NT.pdf"),
+  paste0(fig_dir, "/Volcano_Plot_ASD_vs_non-ASD.pdf"),
   volcano_plot,
   width = 10,
   height = 10,
@@ -246,7 +250,7 @@ ggsave(
 )
 
 ggsave(
-  paste0(fig_dir, "/Volcano_Plot_ASD_vs_NT.png"),
+  paste0(fig_dir, "/Volcano_Plot_ASD_vs_non-ASD.png"),
   volcano_plot,
   width = 10,
   height = 10,
@@ -273,7 +277,7 @@ manhattan_plot <- ggplot(manhattan_data, aes(x = position, y = log10p, color = S
   ) +
   scale_color_manual(values = c("Significant" = "#E41A1C", "Not significant" = "gray70")) +
   labs(
-    title = "Manhattan Plot: ASD vs NT Microbial Differences",
+    title = "Manhattan Plot: ASD vs non-ASD Microbial Differences",
     x = "Species (sorted alphabetically)",
     y = expression(-Log[10]~P-value)
   ) +
@@ -289,7 +293,7 @@ manhattan_plot <- ggplot(manhattan_data, aes(x = position, y = log10p, color = S
 print(manhattan_plot)
 
 ggsave(
-  paste0(output_dir, "/Manhattan_Plot_ASD_vs_NT.pdf"),
+  paste0(output_dir, "/Manhattan_Plot_ASD_vs_non-ASD.pdf"),
   manhattan_plot,
   width = 12,
   height = 6
@@ -383,21 +387,15 @@ if (nrow(significant_species) > 0) {
 
 # ================= 9. Save results =================
 
-write.table(
+write_results_tsv(
   asd_results,
-  paste0(output_dir, "/ASD_Differential_Analysis_Results.tsv"),
-  sep = "\t",
-  row.names = FALSE,
-  quote = FALSE
+  paste0(output_dir, "/ASD_Differential_Analysis_Results.tsv")
 )
 
 if (nrow(significant_species) > 0) {
-  write.table(
+  write_results_tsv(
     significant_species,
-    paste0(output_dir, "/Significant_ASD_Species.tsv"),
-    sep = "\t",
-    row.names = FALSE,
-    quote = FALSE
+    paste0(output_dir, "/Significant_ASD_Species.tsv")
   )
 }
 
@@ -406,12 +404,12 @@ if (nrow(significant_species) > 0) {
 filtered_species_count <- ncol(abundance_matrix) - length(unique(asd_results$feature))
 
 report_text <- c(
-  "ASD vs NT Microbial Differential Analysis Report",
+  "ASD vs non-ASD Microbial Differential Analysis Report",
   "==============================================",
   paste("Analysis date:", Sys.Date()),
   paste("Total samples analyzed:", nrow(sample_info)),
   paste("ASD samples:", sum(sample_info$ASD_status == "ASD")),
-  paste("NT samples:", sum(sample_info$ASD_status == "NT")),
+  paste("non-ASD samples:", sum(sample_info$ASD_status == "non-ASD")),
   paste("Total species in input:", ncol(abundance_matrix)),
   paste("Species analyzed by MaAsLin2:", length(unique(asd_results$feature))),
   paste("Species filtered out by MaAsLin2:", filtered_species_count),
@@ -419,7 +417,7 @@ report_text <- c(
   "",
   "Covariates adjusted for: Age, Sex",
   "Multiple testing correction: Benjamini-Hochberg (BH)",
-  "Reference group: NT for ASD_status, Male for Sex",
+  "Reference group: non-ASD for ASD_status, Male for Sex",
   "",
   paste("Output directory:", output_dir)
 )
@@ -434,12 +432,9 @@ if (nrow(significant_species) > 0) {
     ) %>%
     select(Species, Direction, coef, pval, qval)
   
-  write.table(
+  write_results_tsv(
     sig_summary,
-    paste0(output_dir, "/Significant_Species_Summary.tsv"),
-    sep = "\t",
-    row.names = FALSE,
-    quote = FALSE
+    paste0(output_dir, "/Significant_Species_Summary.tsv")
   )
   
   cat("\nAnalysis complete. Results saved to:", output_dir, "\n")
@@ -464,12 +459,9 @@ format_species_name <- function(species_name) {
 
 asd_results$formatted_feature <- sapply(asd_results$feature, format_species_name)
 
-write.table(
+write_results_tsv(
   asd_results,
-  paste0(output_dir, "/ASD_Differential_Analysis_Results_Formatted.tsv"),
-  sep = "\t",
-  row.names = FALSE,
-  quote = FALSE
+  paste0(output_dir, "/ASD_Differential_Analysis_Results_Formatted.tsv")
 )
 
 # ================= 12. Plot LDA-style effect sizes =================
@@ -478,7 +470,7 @@ if (nrow(significant_species) > 0) {
   lda_data <- significant_species %>%
     mutate(
       abs_coef = abs(coef),
-      Direction = ifelse(coef > 0, "ASD", "NT"),
+      Direction = ifelse(coef > 0, "ASD", "non-ASD"),
       Species = gsub("_", " ", feature)
     ) %>%
     arrange(desc(abs_coef))
@@ -488,7 +480,7 @@ if (nrow(significant_species) > 0) {
   lda_plot <- ggplot(top_lda, aes(x = reorder(Species, abs_coef), y = abs_coef, fill = Direction)) +
     geom_bar(stat = "identity") +
     coord_flip() +
-    scale_fill_manual(values = c("ASD" = "#E41A1C", "NT" = "#377EB8")) +
+    scale_fill_manual(values = c("ASD" = "#E41A1C", "non-ASD" = "#377EB8")) +
     labs(
       title = "Top 30 Species with Largest Effect Sizes",
       x = "Species",

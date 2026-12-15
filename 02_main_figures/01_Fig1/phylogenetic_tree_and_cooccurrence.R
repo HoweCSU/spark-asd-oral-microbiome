@@ -119,6 +119,7 @@ p_final <- p_base +
 print(p_final)
 
 # Export the large-format tree
+dir.create("outputs/legacy", recursive = TRUE, showWarnings = FALSE)
 ggsave("outputs/legacy/Fig3a.pdf",
        p_final, width = 14, height = 10, dpi = 600)
 ggsave("outputs/legacy/Fig3a.png",
@@ -153,12 +154,16 @@ dis_abund_t$spid <- rownames(dis_abund_t)
 dis_clinical <- read.delim("inputs/spark_discovery_metadata.tsv",
                            sep = "\t") %>%
   select(spid, asd) %>%
-  mutate(asd = ifelse(asd == "True", "ASD", "NT"))
+  mutate(asd = toupper(trimws(as.character(asd))))
+stopifnot(!anyDuplicated(dis_clinical$spid),
+          all(dis_clinical$asd %in% c("TRUE", "FALSE", "1", "0", "ASD", "NON-ASD")))
+dis_clinical$asd <- ifelse(dis_clinical$asd %in% c("TRUE", "1", "ASD"), "ASD", "non-ASD")
 
 dis_merged <- dis_abund_t %>% inner_join(dis_clinical, by = "spid")
+stopifnot(length(unique(dis_merged$asd)) == 2L)
 
 dis_asd <- dis_merged %>% filter(asd == "ASD") %>% select(-spid, -asd)
-dis_nt  <- dis_merged %>% filter(asd == "NT")  %>% select(-spid, -asd)
+dis_nt  <- dis_merged %>% filter(asd == "non-ASD")  %>% select(-spid, -asd)
 
 keep_species <- (colSums(dis_asd) > 0) | (colSums(dis_nt) > 0)
 dis_asd <- dis_asd[, keep_species]
@@ -263,7 +268,7 @@ plot_net <- function(tbl, title) {
 }
 
 p_asd <- plot_net(asd_tbl, "ASD Group")
-p_nt  <- plot_net(nt_tbl,  "NT Group")
+p_nt  <- plot_net(nt_tbl,  "non-ASD Group")
 
 combined_plot <- (p_asd + p_nt) +
   plot_layout(guides = "collect") &
